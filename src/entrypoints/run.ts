@@ -11,19 +11,14 @@ import { dirname } from "path";
 import { spawn } from "child_process";
 import { appendFile } from "fs/promises";
 import { existsSync, readFileSync } from "fs";
-import { setupGitHubToken, WorkflowValidationSkipError } from "../github/token";
-import {
-  checkBotActorPullRequestAuthor,
-  checkWritePermissions,
-} from "../github/validation/permissions";
+import { WorkflowValidationSkipError } from "../github/token";
+import { checkBotActorPullRequestAuthor } from "../github/validation/permissions";
 import { checkHumanActor } from "../github/validation/actor";
 import {
   isCommentOnRefusedForkPr,
   isRefusedForkEvent,
 } from "../github/validation/fork-pr";
 import { getUntrustedPrDisallowedTools } from "../github/validation/untrusted-pr";
-import { createOctokit } from "../github/api/client";
-import type { Octokits } from "../github/api/client";
 import {
   parseGitHubContext,
   isEntityContext,
@@ -34,8 +29,8 @@ import {
 } from "../github/context";
 import type { GitHubContext } from "../github/context";
 import { detectMode } from "../modes/detector";
-import { prepareTagMode } from "../modes/tag";
-import { prepareAgentMode } from "../modes/agent";
+import { getProvider } from "../providers";
+import type { GitProvider } from "../providers";
 import {
   checkContainsTrigger,
   isModeration,
@@ -66,7 +61,6 @@ import { validateBranchName } from "../github/operations/branch";
 import type { BranchInfo } from "../github/operations/branch";
 import { collectActionInputsPresence } from "./collect-inputs";
 import { postBufferedInlineComments } from "./post-buffered-inline-comments";
-import { updateCommentLink } from "./update-comment-link";
 import { formatTurnsFromData } from "./format-turns";
 import type { Turn } from "./format-turns";
 import { redactSecrets } from "../github/utils/sanitizer";
@@ -200,7 +194,7 @@ async function run() {
   let prepareSuccess = true;
   let prepareError: string | undefined;
   let context: GitHubContext | undefined;
-  let octokit: Octokits | undefined;
+  let provider: GitProvider | undefined;
   let workloadIdentity: WorkloadIdentityHandle | undefined;
   // Paths reverted to the PR base branch, which cleanup must not commit back
   // onto the PR author's branch. Empty unless restoreConfigFromBase ran.
@@ -260,12 +254,13 @@ async function run() {
     }
 
     const modeName = detectMode(context);
+    provider = getProvider(context);
     console.log(
-      `Auto-detected mode: ${modeName} for event: ${context.eventName}`,
+      `Auto-detected mode: ${modeName} for event: ${context.eventName} (provider: ${provider.name})`,
     );
 
     try {
-      githubToken = await setupGitHubToken();
+      githubToken = await provider.setupToken();
     } catch (error) {
       if (error instanceof WorkflowValidationSkipError) {
         core.setOutput("skipped_due_to_workflow_validation_mismatch", "true");
@@ -275,8 +270,6 @@ async function run() {
       throw error;
     }
 
-    octokit = createOctokit(githubToken);
-
     // Set GITHUB_TOKEN and GH_TOKEN in process env for downstream usage
     process.env.GITHUB_TOKEN = githubToken;
     process.env.GH_TOKEN = githubToken;
@@ -285,11 +278,9 @@ async function run() {
     // events, whose upstream run may have been started by an actor without
     // write access (e.g. the author of a fork pull request)
     if (isEntityContext(context) || isWorkflowRunEvent(context)) {
-      const hasWritePermissions = await checkWritePermissions(
-        octokit.rest,
+      const hasWritePermissions = await provider.checkWritePermissions(
+        githubToken,
         context,
-        context.inputs.allowedNonWriteUsers,
-        !!process.env.OVERRIDE_GITHUB_TOKEN,
       );
       if (!hasWritePermissions) {
         throw new Error(
@@ -313,8 +304,10 @@ async function run() {
       return;
     }
 
+    // The checks below are shared by all providers
+    const restClient = provider.createRestClient(githubToken);
     const botActorAllowed = await checkBotActorPullRequestAuthor(
-      octokit.rest,
+      restClient,
       context,
       context.inputs.allowedNonWriteUsers,
       !!process.env.OVERRIDE_GITHUB_TOKEN,
@@ -328,10 +321,10 @@ async function run() {
     // Before the action checks anything out
     if (
       isRefusedFork ||
-      (await isCommentOnRefusedForkPr(octokit.rest, context))
+      (await isCommentOnRefusedForkPr(restClient, context))
     ) {
       // Prepare would have refused a bot that isn't allowed
-      await checkHumanActor(octokit.rest, context);
+      await checkHumanActor(restClient, context);
       core.warning(FORK_REFUSED);
       return;
     }
@@ -341,7 +334,7 @@ async function run() {
     // access. Hooks go off here, before the action checks out such a PR's head, and
     // keep running for trusted authors, whose repositories may rely on them.
     const untrustedPrDisallowedTools = isEntityContext(context)
-      ? await getUntrustedPrDisallowedTools(octokit.rest, context)
+      ? await getUntrustedPrDisallowedTools(restClient, context)
       : [];
     const hooksOff = untrustedPrDisallowedTools.length > 0;
     disableGitPrograms({ hooks: hooksOff });
@@ -350,15 +343,12 @@ async function run() {
     console.log(
       `Preparing with mode: ${modeName} for event: ${context.eventName}`,
     );
-    const prepareResult =
-      modeName === "tag"
-        ? await prepareTagMode({
-            context,
-            octokit,
-            githubToken,
-            skipLfsDownloads: hooksOff,
-          })
-        : await prepareAgentMode({ context, octokit, githubToken });
+    const prepareResult = await provider.prepare({
+      mode: modeName,
+      context,
+      token: githubToken,
+      skipLfsDownloads: hooksOff,
+    });
 
     commentId = prepareResult.commentId;
     claudeBranch = prepareResult.branchInfo.claudeBranch;
@@ -547,17 +537,16 @@ async function run() {
       context &&
       isEntityContext(context) &&
       githubToken &&
-      octokit
+      provider
     ) {
       try {
-        await updateCommentLink({
+        await provider.updateTrackingComment({
           commentId,
           githubToken,
           claudeBranch,
           baseBranch: baseBranch || context.repository.default_branch || "main",
           triggerUsername: context.actor,
           context,
-          octokit,
           claudeSuccess,
           outputFile: executionFile,
           prepareSuccess,

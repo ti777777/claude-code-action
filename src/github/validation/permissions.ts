@@ -38,7 +38,7 @@ function isAllowedBot(actor: string, allowedBots: string): boolean {
  *
  * Returns null when the run's origin cannot be determined.
  */
-function getActorsToCheck(context: GitHubContext): string[] | null {
+export function getActorsToCheck(context: GitHubContext): string[] | null {
   const actors = [context.actor];
 
   if (isWorkflowRunEvent(context)) {
