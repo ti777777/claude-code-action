@@ -88,6 +88,30 @@ server.tool(
 );
 
 server.tool(
+  "create_issue",
+  "Create a new Gitea issue",
+  {
+    ...repoArgs,
+    title: z.string().describe("Issue title"),
+    body: z.string().describe("Issue body (markdown)"),
+  },
+  async ({ owner, repo, title, body }) => {
+    try {
+      const [o, r] = resolveRepo(owner, repo);
+      const created = await getClient().createIssue(
+        o,
+        r,
+        sanitizeContent(title),
+        sanitizeContent(body),
+      );
+      return ok(created);
+    } catch (error) {
+      return fail(error);
+    }
+  },
+);
+
+server.tool(
   "list_issue_comments",
   "List comments on a Gitea issue or pull request",
   { ...repoArgs, index: z.number().describe("Issue or PR number") },

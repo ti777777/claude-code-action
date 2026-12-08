@@ -236,6 +236,15 @@ export class GiteaClient {
     return this.get(`/repos/${owner}/${repo}/issues/${index}`);
   }
 
+  createIssue(
+    owner: string,
+    repo: string,
+    title: string,
+    body: string,
+  ): Promise<GiteaIssue> {
+    return this.post(`/repos/${owner}/${repo}/issues`, { title, body });
+  }
+
   listIssueComments(
     owner: string,
     repo: string,
